@@ -5,7 +5,7 @@
  * 唯独 getMediaSource 覆写为走 GD音乐台官方免签 API（music-api.gdstudio.xyz），
  * 拿到的是网易云官方音源直链，绕开原插件失效的第三方兜底链。
  *
- * 构建时间: 2026-12-14T09:22:36.940Z
+ * 构建时间: 2026-12-14T09:33:36.380Z
  * 内嵌插件: netease-source.plugin.js v1.9.67 (758804 chars)
  * 原始作者: hebijunge  融合改动: 李海
  */
@@ -87,9 +87,13 @@ async function gdGetMediaSource(musicItem, quality) {
 function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 async function gdApi(params) {
     const host = getGdHost();
-    const base = 'https://' + host + '/api.php';
+    const parts = [];
+    const keys = Object.keys(params || {});
+    for (let i = 0; i < keys.length; i++) {
+        parts.push(encodeURIComponent(keys[i]) + '=' + encodeURIComponent(params[keys[i]]));
+    }
+    const url = 'https://' + host + '/api.php' + (parts.length ? '?' + parts.join('&') : '');
     const cfg = {
-        params: params,
         headers: {
             'User-Agent': UA,
             'X-Requested-With': 'XMLHttpRequest',
@@ -98,30 +102,48 @@ async function gdApi(params) {
         timeout: 15000,
         proxy: getProxy(),
     };
-    // GD 限制：10秒≤5次、1分钟≤10次；429/503 时分次退避重试
+    // GD 限制：10秒≤5次、1分钟≤10次；429/503/521 时分次退避重试
     const delays = [0, 3000, 6000, 12000];
     let lastErr = null;
     for (let i = 0; i < delays.length; i++) {
         if (delays[i]) await sleep(delays[i]);
         try {
-            const res = await axios.get(base, cfg);
-            // 有些限流返回 200 但 body 是错误对象，也当限流处理
-            if (res.status === 429 || res.status === 503) { lastErr = new Error('HTTP ' + res.status); continue; }
-            return res.data;
+            const res = await axios.get(url, cfg);
+            const d = typeof res.data === 'string' ? (function () { try { return JSON.parse(res.data); } catch (e) { return res.data; } })() : res.data;
+            diag('GD ' + (params && params.types), 'HTTP ' + res.status + ' type=' + (Array.isArray(d) ? 'array[' + d.length + ']' : typeof d));
+            if (res.status === 429 || res.status === 503 || res.status === 521) { lastErr = new Error('HTTP ' + res.status); continue; }
+            return d;
         } catch (e) {
             const code = e && e.response && e.response.status;
             lastErr = e;
-            if (code === 429 || code === 503) continue;
+            diag('GD ' + (params && params.types), 'ERR ' + (code || '') + ' ' + (e && e.message));
+            if (code === 429 || code === 503 || code === 521) continue;
             throw e;
         }
     }
-    throw new Error('GD API 繁忙/不可用（已重试 ' + delays.length + ' 次），请稍后再试：' + (lastErr && lastErr.message));
+    throw new Error('GD API 繁忙/不可用（已重试 ' + delays.length + ' 次）：' + (lastErr && lastErr.message));
+}
+
+// ===== 诊断日志：把每次请求结果记在内存，失败时可抛给用户看 =====
+const DIAG = [];
+function diag(tag, msg) {
+    try {
+        const line = tag + ': ' + msg;
+        DIAG.push(line);
+        if (DIAG.length > 30) DIAG.shift();
+    } catch (e) { /* ignore */ }
 }
 
 // ===== 网易云官方接口请求（主源，稳定；带限流重试）=====
+// 关键：手动拼 URL（不用 axios params），避免客户端沙箱 axios 对含 []{}" 的 JSON 参数序列化差异
 async function neApi(path, params) {
+    const parts = [];
+    const keys = Object.keys(params || {});
+    for (let i = 0; i < keys.length; i++) {
+        parts.push(encodeURIComponent(keys[i]) + '=' + encodeURIComponent(params[keys[i]]));
+    }
+    const url = 'https://music.163.com' + path + (parts.length ? '?' + parts.join('&') : '');
     const cfg = {
-        params: params || {},
         headers: { 'User-Agent': UA, 'Referer': 'https://music.163.com', 'Accept': 'application/json, text/plain, */*' },
         timeout: 15000,
         proxy: getProxy(),
@@ -131,15 +153,16 @@ async function neApi(path, params) {
     for (let i = 0; i < delays.length; i++) {
         if (delays[i]) await sleep(delays[i]);
         try {
-            const res = await axios.get('https://music.163.com' + path, cfg);
-            const d = res.data;
+            const res = await axios.get(url, cfg);
+            const d = typeof res.data === 'string' ? (function () { try { return JSON.parse(res.data); } catch (e) { return res.data; } })() : res.data;
+            diag('NE ' + path, 'HTTP ' + res.status + ' code=' + (d && d.code) + ' keys=' + (d && typeof d === 'object' ? Object.keys(d).slice(0, 6).join(',') : typeof d));
             if (d && (d.code === 200 || d.code === 0)) return d;
-            // 网易云用 code 表示错误，401/403/429 等当限流重试
             if (d && (d.code === 429 || d.code === 403)) { lastErr = new Error('code ' + d.code); continue; }
             return d; // 其他 code（如 404 歌单不存在）直接返回给上层判断
         } catch (e) {
             const code = e && e.response && e.response.status;
             lastErr = e;
+            diag('NE ' + path, 'ERR ' + (code || '') + ' ' + (e && e.message));
             if (code === 429 || code === 503 || code === 521) continue;
             throw e;
         }
@@ -228,16 +251,24 @@ async function neImportSheetById(id) {
     return buildSheet(pl, songs);
 }
 
-// 统一歌单导入：网易云官方主源，失败回退 GD
+// 统一歌单导入：网易云官方主源，失败回退 GD；全失败抛带诊断的错误
 async function importSheetDual(id) {
+    let neErr = null;
     try {
         const sheet = await neImportSheetById(id);
         if (sheet.musicList.length) return sheet;
-    } catch (e) { /* 主源失败，回退 GD */ }
-    const data = await gdApi({ types: 'playlist', source: 'netease', id: id });
-    const pl = data && data.playlist;
-    if (!pl) throw new Error('歌单读取失败（网易云官方与 GD 均不可用）');
-    return gdPlaylistToSheet(pl);
+        neErr = new Error('官方源返回0首');
+    } catch (e) { neErr = e; }
+    try {
+        const data = await gdApi({ types: 'playlist', source: 'netease', id: id });
+        const pl = data && data.playlist;
+        if (pl) {
+            const sheet = gdPlaylistToSheet(pl);
+            if (sheet.musicList.length) return sheet;
+        }
+    } catch (e) { /* GD 也失败 */ }
+    // 两个源都失败：抛出诊断，让用户在客户端能看到真实原因
+    throw new Error('歌单导入失败 ID=' + id + ' ｜ 官方源: ' + (neErr && neErr.message) + ' ｜ ' + DIAG.join(' ; '));
 }
 
 // 从各种输入里提取歌单 ID（链接/分享文案/纯数字/netease_playlist_xxx）
@@ -270,7 +301,7 @@ async function gdGetMusicSheetInfo(sheetItem, page) {
     const id = extractSheetId(sheetItem && (sheetItem.id || sheetItem));
     let sheet;
     try { sheet = await importSheetDual(id); }
-    catch (e) { return { isEnd: true, musicList: [] }; }
+    catch (e) { throw e; /* 不再吞错误，让客户端显示真实诊断 */ }
     // MusicFree 歌单详情协议：{ isEnd, musicList, sheetItem? }
     const result = { isEnd: true, musicList: sheet.musicList };
     if (page === 1 || page == null) {
@@ -337,8 +368,8 @@ async function gdImportMusicItem(urlLike) {
 
 // ===== 导出：继承 netease 全部方法，替换播放/歌单方法与用户变量 =====
 const fusion = Object.assign({}, _netease);
-fusion.platform = '网易云·双源融合 v5';
-fusion.version = '1.9.67-gd5';
+fusion.platform = '网易云·双源融合 v6';
+fusion.version = '1.9.67-gd6';
 fusion.description = '双源容灾版：歌单解析优先网易云官方 trackIds 批量拉取(GD 挂了也能用)，播放优先 GD 官方免签 API 失败回退原生兜底；搜索/推荐/歌词等继承 netease 原生实现。';
 fusion.srcUrl = 'https://raw.githubusercontent.com/wlp20190201301-sudo/musicfree-gdmusic/main/netease-gd-fusion.plugin.js';
 

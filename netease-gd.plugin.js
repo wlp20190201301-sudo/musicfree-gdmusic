@@ -5,7 +5,7 @@
  * 唯独 getMediaSource 覆写为走 GD音乐台官方免签 API（music-api.gdstudio.xyz），
  * 拿到的是网易云官方音源直链，绕开原插件失效的第三方兜底链。
  *
- * 构建时间: 2026-12-14T06:57:22.246Z
+ * 构建时间: 2026-12-14T07:13:14.719Z
  * 内嵌插件: netease-source.plugin.js v1.9.67 (758804 chars)
  * 原始作者: hebijunge  融合改动: 李海
  */
@@ -66,18 +66,21 @@ function mapBitrate(quality) {
     return 320;
 }
 
-// ===== 覆写：播放走 GD 官方免签 API（复用带重试的 gdApi）=====
+// ===== 覆写：播放优先 GD 官方免签 API，失败回退 netease 原生兜底链 =====
 async function gdGetMediaSource(musicItem, quality) {
-    const id = extractNeteaseId(musicItem);
-    const br = mapBitrate(quality);
-    const data = await gdApi({ types: 'url', source: 'netease', id: id, br: br });
-    if (!data || !data.url) return null;
-    return {
-        url: data.url,
-        headers: { 'user-agent': UA },
-        maxAge: 300,
-        quality: quality,
-    };
+    try {
+        const id = extractNeteaseId(musicItem);
+        const br = mapBitrate(quality);
+        const data = await gdApi({ types: 'url', source: 'netease', id: id, br: br });
+        if (data && data.url) {
+            return { url: data.url, headers: { 'user-agent': UA }, maxAge: 300, quality: quality };
+        }
+    } catch (e) { /* GD 不可用，回退 netease 原生 */ }
+    // 回退：netease 插件原生 getMediaSource（走酷我/海棠等第三方兜底）
+    if (typeof _netease.getMediaSource === 'function') {
+        return await _netease.getMediaSource(musicItem, quality);
+    }
+    return null;
 }
 
 // ===== 通用 GD API 请求（带 429/503 限流自动退避重试）=====
@@ -112,37 +115,84 @@ async function gdApi(params) {
             throw e;
         }
     }
-    throw new Error('GD API 繁忙（已重试 ' + delays.length + ' 次），请稍后再试：' + (lastErr && lastErr.message));
+    throw new Error('GD API 繁忙/不可用（已重试 ' + delays.length + ' 次），请稍后再试：' + (lastErr && lastErr.message));
 }
 
-// ===== 把 GD 返回的网易云原始 playlist 转成 MusicFree 歌单对象 =====
-function gdPlaylistToSheet(pl) {
-    const tracks = Array.isArray(pl.tracks) ? pl.tracks : [];
+// ===== 网易云官方接口请求（主源，稳定；带限流重试）=====
+async function neApi(path, params) {
+    const cfg = {
+        params: params || {},
+        headers: { 'User-Agent': UA, 'Referer': 'https://music.163.com', 'Accept': 'application/json, text/plain, */*' },
+        timeout: 15000,
+        proxy: getProxy(),
+    };
+    const delays = [0, 2000, 4000, 8000];
+    let lastErr = null;
+    for (let i = 0; i < delays.length; i++) {
+        if (delays[i]) await sleep(delays[i]);
+        try {
+            const res = await axios.get('https://music.163.com' + path, cfg);
+            const d = res.data;
+            if (d && (d.code === 200 || d.code === 0)) return d;
+            // 网易云用 code 表示错误，401/403/429 等当限流重试
+            if (d && (d.code === 429 || d.code === 403)) { lastErr = new Error('code ' + d.code); continue; }
+            return d; // 其他 code（如 404 歌单不存在）直接返回给上层判断
+        } catch (e) {
+            const code = e && e.response && e.response.status;
+            lastErr = e;
+            if (code === 429 || code === 503 || code === 521) continue;
+            throw e;
+        }
+    }
+    throw new Error('网易云接口繁忙（已重试）：' + (lastErr && lastErr.message));
+}
+
+// 从网易云官方 trackIds 批量拉取完整曲目（每批 50 首）
+async function neFetchTracks(ids) {
+    const songs = [];
+    const BATCH = 50;
+    for (let start = 0; start < ids.length; start += BATCH) {
+        const slice = ids.slice(start, start + BATCH);
+        const c = JSON.stringify(slice.map(function (x) { return { id: Number(x) }; }));
+        const d = await neApi('/api/v3/song/detail', { c: c });
+        const batch = (d && d.songs) || [];
+        for (let j = 0; j < batch.length; j++) songs.push(batch[j]);
+        if (batch.length < slice.length) break; // 有失效曲目，停止避免无谓请求
+        if (start + BATCH < ids.length) await sleep(300); // 轻微间隔防限流
+    }
+    return songs;
+}
+
+// ===== 把网易云原始曲目（GD tracks 或官方 songs，格式一致）转成 MusicFree musicItem =====
+function neTrackToMusicItem(t) {
+    const al = t.al || {};
+    const ar = Array.isArray(t.ar) ? t.ar.map(function (x) { return x && x.name; }).filter(Boolean).join(', ') : '';
+    const qualities = {};
+    if (t.l && t.l.br) qualities['128k'] = { size: t.l.size || 0, bitrate: t.l.br };
+    if (t.m && t.m.br) qualities['192k'] = { size: t.m.size || 0, bitrate: t.m.br };
+    if (t.h && t.h.br) qualities['320k'] = { size: t.h.size || 0, bitrate: t.h.br };
+    if (t.sq && t.sq.br) qualities['flac'] = { size: t.sq.size || 0, bitrate: t.sq.br };
+    if (t.hr && t.hr.br) qualities['hires'] = { size: t.hr.size || 0, bitrate: t.hr.br };
+    const art = al.picUrl ? String(al.picUrl).replace(/^http:/, 'https:') : '';
+    return {
+        id: 'netease_' + t.id,
+        title: t.name || '未知歌曲',
+        artist: ar || '未知',
+        album: al.name || '',
+        duration: parseInt((t.dt || 0) / 1000, 10),
+        artwork: art,
+        platform: 'netease',
+        _src: { netease: { id: String(t.id), mv: t.mv ? String(t.mv) : '' } },
+        _srcOrder: ['netease'],
+        qualities: qualities,
+    };
+}
+
+// 从 playlist 元信息 + 曲目数组构造歌单对象
+function buildSheet(pl, tracks) {
     const musicList = [];
     for (let i = 0; i < tracks.length; i++) {
-        const t = tracks[i];
-        if (!t || !t.id) continue;
-        const al = t.al || {};
-        const ar = Array.isArray(t.ar) ? t.ar.map(function (x) { return x && x.name; }).filter(Boolean).join(', ') : '';
-        const qualities = {};
-        if (t.l && t.l.br) qualities['128k'] = { size: t.l.size || 0, bitrate: t.l.br };
-        if (t.m && t.m.br) qualities['192k'] = { size: t.m.size || 0, bitrate: t.m.br };
-        if (t.h && t.h.br) qualities['320k'] = { size: t.h.size || 0, bitrate: t.h.br };
-        if (t.sq && t.sq.br) qualities['flac'] = { size: t.sq.size || 0, bitrate: t.sq.br };
-        if (t.hr && t.hr.br) qualities['hires'] = { size: t.hr.size || 0, bitrate: t.hr.br };
-        const art = al.picUrl ? String(al.picUrl).replace(/^http:/, 'https:') : '';
-        musicList.push({
-            id: 'netease_' + t.id,
-            title: t.name || '未知歌曲',
-            artist: ar || '未知',
-            album: al.name || '',
-            duration: parseInt((t.dt || 0) / 1000, 10),
-            artwork: art,
-            platform: 'netease',
-            _src: { netease: { id: String(t.id), mv: t.mv ? String(t.mv) : '' } },
-            _srcOrder: ['netease'],
-            qualities: qualities,
-        });
+        if (tracks[i] && tracks[i].id) musicList.push(neTrackToMusicItem(tracks[i]));
     }
     return {
         id: 'netease_playlist_' + pl.id,
@@ -157,6 +207,37 @@ function gdPlaylistToSheet(pl) {
         artist: (pl.creator && pl.creator.nickname) || '',
         author: (pl.creator && pl.creator.nickname) || '',
     };
+}
+
+// GD 返回格式：playlist.tracks 已是完整曲目
+function gdPlaylistToSheet(pl) {
+    return buildSheet(pl, Array.isArray(pl.tracks) ? pl.tracks : []);
+}
+
+// ===== 主源：网易云官方接口拿 trackIds，再批量拉全曲目（GD 挂了也能用）=====
+async function neImportSheetById(id) {
+    // 1. 歌单详情：拿元信息 + trackIds
+    const d = await neApi('/api/v6/playlist/detail', { id: id, n: 1000 });
+    const pl = d && d.playlist;
+    if (!pl) throw new Error('歌单不存在或已设为隐私（网易云返回 code ' + ((d && d.code) || '?') + '）');
+    const trackIds = (pl.trackIds || []).map(function (x) { return x.id; });
+    if (!trackIds.length) throw new Error('歌单为空');
+    // 2. 批量拉全曲目
+    const songs = await neFetchTracks(trackIds);
+    if (!songs.length) throw new Error('未能读取歌单曲目');
+    return buildSheet(pl, songs);
+}
+
+// 统一歌单导入：网易云官方主源，失败回退 GD
+async function importSheetDual(id) {
+    try {
+        const sheet = await neImportSheetById(id);
+        if (sheet.musicList.length) return sheet;
+    } catch (e) { /* 主源失败，回退 GD */ }
+    const data = await gdApi({ types: 'playlist', source: 'netease', id: id });
+    const pl = data && data.playlist;
+    if (!pl) throw new Error('歌单读取失败（网易云官方与 GD 均不可用）');
+    return gdPlaylistToSheet(pl);
 }
 
 // 从各种输入里提取歌单 ID（链接/分享文案/纯数字/netease_playlist_xxx）
@@ -176,24 +257,20 @@ function extractSheetId(text) {
     throw new Error('无法识别歌单 ID，请粘贴歌单链接或纯数字 ID');
 }
 
-// ===== 覆写：歌单导入走 GD =====
+// ===== 覆写：歌单导入（网易云官方主源 + GD 备源）=====
 async function gdImportMusicSheet(urlLike) {
     const id = extractSheetId(urlLike);
-    const data = await gdApi({ types: 'playlist', source: 'netease', id: id });
-    const pl = data && data.playlist;
-    if (!pl) throw new Error('未读取到歌单，请检查链接或稍后重试');
-    const sheet = gdPlaylistToSheet(pl);
+    const sheet = await importSheetDual(id);
     if (!sheet.musicList.length) throw new Error('歌单为空或没有可导入的曲目');
     return sheet;
 }
 
-// ===== 覆写：歌单详情/曲目列表走 GD =====
+// ===== 覆写：歌单详情/曲目列表（双源）=====
 async function gdGetMusicSheetInfo(sheetItem, page) {
     const id = extractSheetId(sheetItem && (sheetItem.id || sheetItem));
-    const data = await gdApi({ types: 'playlist', source: 'netease', id: id });
-    const pl = data && data.playlist;
-    if (!pl) return { isEnd: true, musicList: [] };
-    const sheet = gdPlaylistToSheet(pl);
+    let sheet;
+    try { sheet = await importSheetDual(id); }
+    catch (e) { return { isEnd: true, musicList: [] }; }
     // MusicFree 歌单详情协议：{ isEnd, musicList, sheetItem? }
     const result = { isEnd: true, musicList: sheet.musicList };
     if (page === 1 || page == null) {
@@ -261,8 +338,8 @@ async function gdImportMusicItem(urlLike) {
 // ===== 导出：继承 netease 全部方法，替换播放/歌单方法与用户变量 =====
 const fusion = Object.assign({}, _netease);
 fusion.platform = '网易云(GD音源)';
-fusion.version = '1.9.67-gd4';
-fusion.description = '发现功能(搜索/推荐/歌词等)继承 netease 原生实现；播放与歌单解析走 GD音乐台官方免签 API，取网易云官方音源，遇限流自动退避重试。';
+fusion.version = '1.9.67-gd5';
+fusion.description = '双源容灾版：歌单解析优先网易云官方 trackIds 批量拉取(GD 挂了也能用)，播放优先 GD 官方免签 API 失败回退原生兜底；搜索/推荐/歌词等继承 netease 原生实现。';
 fusion.srcUrl = 'https://raw.githubusercontent.com/wlp20190201301-sudo/musicfree-gdmusic/main/netease-gd.plugin.js';
 
 // 保留 netease 原有用户变量（如 Cookie），追加 GD 相关配置

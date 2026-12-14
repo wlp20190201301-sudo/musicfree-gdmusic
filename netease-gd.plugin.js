@@ -5,7 +5,7 @@
  * 唯独 getMediaSource 覆写为走 GD音乐台官方免签 API（music-api.gdstudio.xyz），
  * 拿到的是网易云官方音源直链，绕开原插件失效的第三方兜底链。
  *
- * 构建时间: 2026-12-14T06:46:00.688Z
+ * 构建时间: 2026-12-14T06:57:22.246Z
  * 内嵌插件: netease-source.plugin.js v1.9.67 (758804 chars)
  * 原始作者: hebijunge  融合改动: 李海
  */
@@ -66,23 +66,11 @@ function mapBitrate(quality) {
     return 320;
 }
 
-// ===== 覆写：播放走 GD 官方免签 API =====
+// ===== 覆写：播放走 GD 官方免签 API（复用带重试的 gdApi）=====
 async function gdGetMediaSource(musicItem, quality) {
     const id = extractNeteaseId(musicItem);
     const br = mapBitrate(quality);
-    const host = getGdHost();
-    const base = 'https://' + host + '/api.php';
-    const res = await axios.get(base, {
-        params: { types: 'url', source: 'netease', id: id, br: br },
-        headers: {
-            'User-Agent': UA,
-            'X-Requested-With': 'XMLHttpRequest',
-            'Accept': 'application/json, text/javascript, */*; q=0.01',
-        },
-        timeout: 15000,
-        proxy: getProxy(),
-    });
-    const data = res.data;
+    const data = await gdApi({ types: 'url', source: 'netease', id: id, br: br });
     if (!data || !data.url) return null;
     return {
         url: data.url,
@@ -92,11 +80,12 @@ async function gdGetMediaSource(musicItem, quality) {
     };
 }
 
-// ===== 通用 GD API 请求 =====
+// ===== 通用 GD API 请求（带 429/503 限流自动退避重试）=====
+function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 async function gdApi(params) {
     const host = getGdHost();
     const base = 'https://' + host + '/api.php';
-    const res = await axios.get(base, {
+    const cfg = {
         params: params,
         headers: {
             'User-Agent': UA,
@@ -105,8 +94,25 @@ async function gdApi(params) {
         },
         timeout: 15000,
         proxy: getProxy(),
-    });
-    return res.data;
+    };
+    // GD 限制：10秒≤5次、1分钟≤10次；429/503 时分次退避重试
+    const delays = [0, 3000, 6000, 12000];
+    let lastErr = null;
+    for (let i = 0; i < delays.length; i++) {
+        if (delays[i]) await sleep(delays[i]);
+        try {
+            const res = await axios.get(base, cfg);
+            // 有些限流返回 200 但 body 是错误对象，也当限流处理
+            if (res.status === 429 || res.status === 503) { lastErr = new Error('HTTP ' + res.status); continue; }
+            return res.data;
+        } catch (e) {
+            const code = e && e.response && e.response.status;
+            lastErr = e;
+            if (code === 429 || code === 503) continue;
+            throw e;
+        }
+    }
+    throw new Error('GD API 繁忙（已重试 ' + delays.length + ' 次），请稍后再试：' + (lastErr && lastErr.message));
 }
 
 // ===== 把 GD 返回的网易云原始 playlist 转成 MusicFree 歌单对象 =====
@@ -255,8 +261,8 @@ async function gdImportMusicItem(urlLike) {
 // ===== 导出：继承 netease 全部方法，替换播放/歌单方法与用户变量 =====
 const fusion = Object.assign({}, _netease);
 fusion.platform = '网易云(GD音源)';
-fusion.version = '1.9.67-gd3';
-fusion.description = '发现功能(搜索/推荐/歌词等)继承 netease 原生实现；播放与歌单解析走 GD音乐台官方免签 API，取网易云官方音源，绕开失效的第三方兜底链。';
+fusion.version = '1.9.67-gd4';
+fusion.description = '发现功能(搜索/推荐/歌词等)继承 netease 原生实现；播放与歌单解析走 GD音乐台官方免签 API，取网易云官方音源，遇限流自动退避重试。';
 fusion.srcUrl = 'https://raw.githubusercontent.com/wlp20190201301-sudo/musicfree-gdmusic/main/netease-gd.plugin.js';
 
 // 保留 netease 原有用户变量（如 Cookie），追加 GD 相关配置

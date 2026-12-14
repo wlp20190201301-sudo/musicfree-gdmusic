@@ -5,7 +5,7 @@
  * 唯独 getMediaSource 覆写为走 GD音乐台官方免签 API（music-api.gdstudio.xyz），
  * 拿到的是网易云官方音源直链，绕开原插件失效的第三方兜底链。
  *
- * 构建时间: 2026-12-14T06:37:14.357Z
+ * 构建时间: 2026-12-14T06:46:00.688Z
  * 内嵌插件: netease-source.plugin.js v1.9.67 (758804 chars)
  * 原始作者: hebijunge  融合改动: 李海
  */
@@ -204,10 +204,58 @@ async function gdGetMusicSheetInfo(sheetItem, page) {
     return result;
 }
 
+// ===== 覆写：单曲导入走 GD；若误贴歌单链接则自动导入其第一首 =====
+async function gdImportMusicItem(urlLike) {
+    const s = String(urlLike == null ? '' : urlLike);
+    // 歌单链接走了"导入单曲"入口：友好处理，导入第一首并提示
+    if (/playlist|netease_playlist_/i.test(s)) {
+        const sheet = await gdImportMusicSheet(s);
+        if (!sheet.musicList.length) throw new Error('歌单为空，没有可导入的歌曲');
+        return sheet.musicList[0];
+    }
+    // 单曲链接：提取数字 ID
+    let m = s.match(/netease_(\d+)/);
+    let id = m ? m[1] : null;
+    if (!id) { m = s.match(/[?&#/]id=(\d+)/); if (m) id = m[1]; }
+    if (!id) { m = s.match(/song[/#](\d+)/); if (m) id = m[1]; }
+    if (!id && /^\d+$/.test(s.trim())) id = s.trim();
+    if (!id) throw new Error('无法识别单曲 ID，请粘贴网易云歌曲链接或纯数字 ID');
+    // 用网易云官方 song/detail 拿单曲信息（该接口稳定可用）
+    const axiosRes = await axios.get('https://music.163.com/api/v3/song/detail', {
+        params: { c: JSON.stringify([{ id: Number(id) }]) },
+        headers: { 'User-Agent': UA, 'Referer': 'https://music.163.com' },
+        timeout: 15000,
+        proxy: getProxy(),
+    });
+    const songs = (axiosRes.data && axiosRes.data.songs) || [];
+    if (!songs.length) throw new Error('未找到该单曲，可能已失效');
+    const t = songs[0];
+    const al = t.al || {};
+    const ar = Array.isArray(t.ar) ? t.ar.map(function (x) { return x && x.name; }).filter(Boolean).join(', ') : '';
+    const qualities = {};
+    if (t.l && t.l.br) qualities['128k'] = { size: t.l.size || 0, bitrate: t.l.br };
+    if (t.m && t.m.br) qualities['192k'] = { size: t.m.size || 0, bitrate: t.m.br };
+    if (t.h && t.h.br) qualities['320k'] = { size: t.h.size || 0, bitrate: t.h.br };
+    if (t.sq && t.sq.br) qualities['flac'] = { size: t.sq.size || 0, bitrate: t.sq.br };
+    if (t.hr && t.hr.br) qualities['hires'] = { size: t.hr.size || 0, bitrate: t.hr.br };
+    return {
+        id: 'netease_' + t.id,
+        title: t.name || '未知歌曲',
+        artist: ar || '未知',
+        album: al.name || '',
+        duration: parseInt((t.dt || 0) / 1000, 10),
+        artwork: al.picUrl ? String(al.picUrl).replace(/^http:/, 'https:') : '',
+        platform: 'netease',
+        _src: { netease: { id: String(t.id), mv: t.mv ? String(t.mv) : '' } },
+        _srcOrder: ['netease'],
+        qualities: qualities,
+    };
+}
+
 // ===== 导出：继承 netease 全部方法，替换播放/歌单方法与用户变量 =====
 const fusion = Object.assign({}, _netease);
 fusion.platform = '网易云(GD音源)';
-fusion.version = '1.9.67-gd2';
+fusion.version = '1.9.67-gd3';
 fusion.description = '发现功能(搜索/推荐/歌词等)继承 netease 原生实现；播放与歌单解析走 GD音乐台官方免签 API，取网易云官方音源，绕开失效的第三方兜底链。';
 fusion.srcUrl = 'https://raw.githubusercontent.com/wlp20190201301-sudo/musicfree-gdmusic/main/netease-gd.plugin.js';
 
@@ -221,5 +269,8 @@ fusion.userVariables = baseVars.concat([
 fusion.getMediaSource = gdGetMediaSource;
 fusion.importMusicSheet = gdImportMusicSheet;
 fusion.getMusicSheetInfo = gdGetMusicSheetInfo;
+fusion.importMusicItem = gdImportMusicItem;
+// 协议标准命名也指向 GD 版，兼容不同 MusicFree 版本
+fusion.importPlaylist = gdImportMusicSheet;
 
 module.exports = fusion;

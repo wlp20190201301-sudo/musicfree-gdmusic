@@ -5,7 +5,7 @@
  * 唯独 getMediaSource 覆写为走 GD音乐台官方免签 API（music-api.gdstudio.xyz），
  * 拿到的是网易云官方音源直链，绕开原插件失效的第三方兜底链。
  *
- * 构建时间: 2026-12-21T02:53:39.809Z
+ * 构建时间: 2026-12-21T08:17:48.894Z
  * 内嵌插件: netease-source.plugin.js v1.9.72 (492274 chars)
  * 原始作者: hebijunge  融合改动: 李海
  */
@@ -66,17 +66,47 @@ function mapBitrate(quality) {
     return 320;
 }
 
-// ===== 覆写：播放优先 GD 官方免签 API，失败回退 netease 原生兜底链 =====
-async function gdGetMediaSource(musicItem, quality) {
+// ===== 网易云官方老接口取链（第一主源，无需加密/VIP，免费歌直出官方直链）=====
+// 接口: https://music.163.com/api/song/enhance/player/url?id=ID&ids=[ID]&br=BR
+// 免费歌返回官方 m801/m701.music.126.net 直链；VIP/版权歌返回 url:null（属版权限制，任何源都救不了）
+async function neOfficialUrl(id, quality) {
     try {
-        const id = extractNeteaseId(musicItem);
+        const brMap = { low: 128000, '128k': 128000, '192k': 192000, standard: 320000, '320k': 320000, high: 999000, '999k': 999000, super: 999000, hires: 999000 };
+        const br = brMap[String(quality || '').toLowerCase()] || 320000;
+        const url = 'https://music.163.com/api/song/enhance/player/url?id=' + encodeURIComponent(id) +
+            '&ids=' + encodeURIComponent('[' + id + ']') + '&br=' + br;
+        const res = await axios.get(url, {
+            headers: { 'User-Agent': UA, 'Referer': 'https://music.163.com', 'Accept': 'application/json, text/plain, */*' },
+            timeout: 12000,
+            proxy: getProxy(),
+        });
+        const d = res.data && res.data.data && res.data.data[0];
+        if (d && d.url) {
+            diag('NE官方取链', 'OK br=' + br + ' url=' + String(d.url).slice(0, 50));
+            return { url: d.url, headers: { 'user-agent': UA, 'referer': 'https://music.163.com' }, maxAge: 1200, quality: quality };
+        }
+        diag('NE官方取链', 'NULL br=' + br + ' (VIP/版权限制)');
+    } catch (e) {
+        diag('NE官方取链', 'ERR ' + (e && e.message));
+    }
+    return null;
+}
+
+// ===== 覆写：播放取链。三级容灾：网易云官方 → GD → netease 原生聚合兜底 =====
+async function gdGetMediaSource(musicItem, quality) {
+    const id = extractNeteaseId(musicItem);
+    // 主源：网易云官方老接口（最稳，免费歌直出官方直链）
+    const official = await neOfficialUrl(id, quality);
+    if (official) return official;
+    // 备源1：GD 官方免签 API
+    try {
         const br = mapBitrate(quality);
         const data = await gdApi({ types: 'url', source: 'netease', id: id, br: br });
         if (data && data.url) {
             return { url: data.url, headers: { 'user-agent': UA }, maxAge: 300, quality: quality };
         }
     } catch (e) { /* GD 不可用，回退 netease 原生 */ }
-    // 回退：netease 插件原生 getMediaSource（走酷我/海棠等第三方兜底）
+    // 备源2：netease 插件原生 getMediaSource（走酷我/海棠等第三方兜底）
     if (typeof _netease.getMediaSource === 'function') {
         return await _netease.getMediaSource(musicItem, quality);
     }
@@ -404,7 +434,7 @@ const fusion = Object.assign({}, _netease);
 // platform 是插件唯一标识，必须与用户已装的 v8 完全一致，否则客户端点更新会判为不同插件而失败。
 // 升级只靠 version 递增，platform 固定不再带版本号。
 fusion.platform = '网易云·双源融合 v8';
-fusion.version = '1.9.72-gd9';
+fusion.version = '1.9.73-gd10';
 fusion.description = '双源容灾版：歌单解析优先网易云官方 trackIds 批量拉取(GD 挂了也能用)，播放优先 GD 官方免签 API 失败回退原生兜底；搜索/推荐/歌词等继承 netease v1.9.72 原生实现。';
 fusion.srcUrl = 'https://raw.githubusercontent.com/wlp20190201301-sudo/musicfree-gdmusic/main/netease-gd-v9.plugin.js';
 

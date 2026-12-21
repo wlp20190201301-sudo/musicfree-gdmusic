@@ -5,7 +5,7 @@
  * 唯独 getMediaSource 覆写为走 GD音乐台官方免签 API（music-api.gdstudio.xyz），
  * 拿到的是网易云官方音源直链，绕开原插件失效的第三方兜底链。
  *
- * 构建时间: 2026-12-21T02:28:37.495Z
+ * 构建时间: 2026-12-21T02:53:39.809Z
  * 内嵌插件: netease-source.plugin.js v1.9.72 (492274 chars)
  * 原始作者: hebijunge  融合改动: 李海
  */
@@ -401,7 +401,9 @@ const _origSearch = _netease.search;
 
 // ===== 导出：继承 netease 全部方法，替换播放/歌单方法与用户变量 =====
 const fusion = Object.assign({}, _netease);
-fusion.platform = '网易云·双源融合 v9';
+// platform 是插件唯一标识，必须与用户已装的 v8 完全一致，否则客户端点更新会判为不同插件而失败。
+// 升级只靠 version 递增，platform 固定不再带版本号。
+fusion.platform = '网易云·双源融合 v8';
 fusion.version = '1.9.72-gd9';
 fusion.description = '双源容灾版：歌单解析优先网易云官方 trackIds 批量拉取(GD 挂了也能用)，播放优先 GD 官方免签 API 失败回退原生兜底；搜索/推荐/歌词等继承 netease v1.9.72 原生实现。';
 fusion.srcUrl = 'https://raw.githubusercontent.com/wlp20190201301-sudo/musicfree-gdmusic/main/netease-gd-v9.plugin.js';
